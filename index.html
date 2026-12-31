@@ -267,7 +267,7 @@
     <div id="staffDashboard" style="display:none;">
       <div class="panel" style="padding:16px 20px;">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-          <div class="live-note"><span class="live-dot"></span>Live — refreshing automatically</div>
+          <div class="live-note"><span class="live-dot"></span><span id="staffLiveText">Live — refreshing automatically</span></div>
           <div style="display:flex;gap:8px;">
             <button class="ghost" id="staffRefreshBtn" type="button">Refresh</button>
             <button class="ghost" id="staffNewToggleBtn" type="button">+ New request</button>
@@ -315,7 +315,7 @@ const DEPARTMENTS = {
     statusOptions: ['Pending','In Process','Completed','On Hold','Cancelled','Ordered new'],
     formFields: [
       { key:'name',         header:'Your Name',                                   label:'Your name',       type:'text',     required:true },
-      { key:'department',   header:'Your Department',                             label:'Your department', type:'text' },
+      { key:'yourDept',     header:'Your Department',                             label:'Your department', type:'text' },
       { key:'requestType',  header:'Request Type',                                label:'Request type',    type:'select', required:true, options:['IT','Admin'] },
       { key:'email',        header:'Email Address',                               label:'Email address',   type:'email',    required:true },
       { key:'details',      header:'Deatils Of Your Concern / Requirement.',      label:'Details of your concern / requirement', type:'textarea', required:true },
@@ -383,6 +383,7 @@ async function apiOnce(action, extra) {
   if (isWrite) {
     res = await fetch(API_URL, { method: 'POST', body: JSON.stringify(payload) });
   } else {
+    payload._t = Date.now(); // never let the browser or a proxy hand back an old copy
     const qs = new URLSearchParams(payload).toString();
     res = await fetch(API_URL + '?' + qs);
   }
@@ -421,7 +422,32 @@ function esc(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function statusClass(s){ return 'status-' + String(s||'').trim().replace(/\s+/g,'-'); }
-function normStatus(s){ return String(s||'').trim(); }
+// Maps whatever is typed in the Sheet's status cell onto one of the dropdown options:
+// blank -> Pending; "completed ", "COMPLETED" -> Completed; a few common synonyms (Done, Rejected...).
+const STATUS_ALIASES = {
+  'done':'Completed', 'complete':'Completed', 'completed':'Completed',
+  'rejected':'Cancelled', 'canceled':'Cancelled',
+  'in progress':'In Process', 'inprocess':'In Process', 'in-process':'In Process',
+  'hold':'On Hold', 'on-hold':'On Hold'
+};
+function normStatus(s){
+  const t = String(s||'').trim().replace(/\s+/g,' ');
+  const opts = cfg().statusOptions;
+  if (!t) return opts.includes('Pending') ? 'Pending' : '';
+  const hit = opts.find(o => o.toLowerCase() === t.toLowerCase());
+  if (hit) return hit;
+  const al = STATUS_ALIASES[t.toLowerCase()];
+  if (al && opts.includes(al)) return al;
+  return t;
+}
+// dd/MM/yyyy (as the backend sends it) -> yyyy-MM-dd for <input type="date">; '' if it isn't a date.
+function toInputDate(v){
+  const s = String(v||'').trim();
+  let m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) return m[3] + '-' + m[2].padStart(2,'0') + '-' + m[1].padStart(2,'0');
+  m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? m[1] + '-' + m[2] + '-' + m[3] : '';
+}
 function cfg(){ return DEPARTMENTS[currentDept]; }
 
 // ---------- Department bar ----------
@@ -471,6 +497,7 @@ function switchDept(key){
     clearInterval(staffPollTimer);
     staffFilter = 'All';
     staffCache = [];
+    lastStaffSig = null;
     document.getElementById('staffDashboard').style.display = 'none';
     document.getElementById('staffNewWrap').innerHTML = '';
     document.getElementById('staffNewWrap').style.display = 'none';
@@ -502,7 +529,7 @@ function updateSearchPanelText(){
 function ticketHtml(r, opts){
   opts = opts || {};
   const c = cfg();
-  const status = r[c.statusField];
+  const status = normStatus(r[c.statusField]);
   const comment = c.commentField ? r[c.commentField] : null;
   const showStaffControls = !!opts.staff;
 
@@ -523,16 +550,16 @@ function ticketHtml(r, opts){
 
   let staffControls = '';
   if (showStaffControls) {
-    const statusOpts = c.statusOptions.map(s => `<option value="${s}" ${s===normStatus(status)?'selected':''}>${s}</option>`).join('');
+    const statusOpts = c.statusOptions.map(s => `<option value="${s}" ${s===status?'selected':''}>${s}</option>`).join('');
     const updateInputs = (c.updateFields||[]).map(f => {
       if (f.type === 'date') {
-        return `<input type="date" class="ufield" data-key="${f.key}" data-row="${r.rowIndex}" placeholder="${esc(f.label)}">`;
+        return `<input type="date" class="ufield" data-key="${f.key}" data-row="${r.rowIndex}" title="${esc(f.label)}" value="${esc(toInputDate(r[f.header]))}">`;
       }
       return `<input type="text" class="ufield" data-key="${f.key}" data-row="${r.rowIndex}" placeholder="${esc(f.label)}" value="${esc(r[f.header]||'')}">`;
     }).join('');
     staffControls = `
       <div class="staff-controls">
-        <select data-row="${r.rowIndex}" class="statusSelect">${statusOpts}</select>
+        <select data-row="${r.rowIndex}" data-orig="${esc(status)}" class="statusSelect">${statusOpts}</select>
         ${updateInputs}
         <button class="primary saveBtn" data-row="${r.rowIndex}" type="button">Update</button>
       </div>`;
@@ -681,10 +708,15 @@ async function lookupSubmitter(){
   submitterPollTimer = setInterval(refreshSubmitter, POLL_MS);
 }
 
+let subSeq = 0, subApplied = 0;
 async function refreshSubmitter(){
   const msgEl = document.getElementById('submitterMsg');
+  const my = ++subSeq, dept = currentDept, who = submitterEmail;
   try{
-    submitterCache = await api('myRequests', { search: submitterEmail });
+    const data = await api('myRequests', { search: submitterEmail });
+    if (dept !== currentDept || who !== submitterEmail || my < subApplied) return;
+    subApplied = my;
+    submitterCache = data;
     msgEl.innerHTML = '';
     buildSubmitterFilterBar();
     renderSubmitterCache();
@@ -757,6 +789,7 @@ document.getElementById('backToSubmitterBtn').addEventListener('click', () => {
 });
 document.getElementById('signOutBtn').addEventListener('click', () => {
   staffPasscode = null;
+  lastStaffSig = null;
   clearInterval(staffPollTimer);
   document.getElementById('staffDashboard').style.display = 'none';
   document.getElementById('passcodeInput').value = '';
@@ -773,6 +806,7 @@ async function staffLogin(){
   try{
     await api('staffAuth', { passcode: pass });
     staffPasscode = pass;
+    lastStaffSig = null; appliedSeq = refreshSeq;
     document.getElementById('staffDashboard').style.display = 'block';
     buildFilterBar();
     await refreshStaff();
@@ -798,13 +832,29 @@ function buildFilterBar(){
   });
 }
 
+let refreshSeq = 0, appliedSeq = 0;
+function setStaffLive(text){ const el = document.getElementById('staffLiveText'); if (el) el.textContent = text; }
+
 async function refreshStaff(){
+  const my = ++refreshSeq;
+  const dept = currentDept;
   try{
-    staffCache = await api('staffRequests', { passcode: staffPasscode });
+    const data = await api('staffRequests', { passcode: staffPasscode });
+    // Ignore answers for another department / after sign-out, and answers older than one already shown
+    // (Apps Script can return two overlapping requests out of order).
+    if (dept !== currentDept || !staffPasscode || my < appliedSeq) return;
+    appliedSeq = my;
+    staffCache = data;
     renderStaffCache();
     renderOverview();
+    setStaffLive('Live — updated ' + new Date().toLocaleTimeString([], { hour:'2-digit', minute:'2-digit', second:'2-digit' }));
   }catch(err){
-    document.getElementById('staffResults').innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    if (dept !== currentDept || !staffPasscode) return;
+    // Keep the list that is already on screen; just say that this refresh failed.
+    if (!staffCache.length) {
+      document.getElementById('staffResults').innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    }
+    setStaffLive("Couldn't refresh (" + err.message + ") — retrying…");
   }
 }
 
@@ -868,7 +918,7 @@ function renderOverview(){
     else other++; // blank / unrecognized status cell — not one of the dropdown options
   });
   const rows = c.statusOptions.map(s => ({ label: s, count: counts[s], cls: statusClass(s) }));
-  if (other > 0) rows.push({ label: 'Other / blank status', count: other, cls: '' });
+  if (other > 0) rows.push({ label: 'Other status', count: other, cls: '' });
   const maxCount = Math.max(1, ...rows.map(r => r.count));
 
   el.innerHTML = `
@@ -887,40 +937,92 @@ function renderOverview(){
           <div class="bar-value">${r.count}</div>
         </div>
       `).join('')}
-      ${other > 0 ? `<div style="margin-top:14px;font-size:12.5px;color:var(--ink-soft);">${other} request${other===1?'':'s'} ${other===1?'has':'have'} a status cell that's blank or doesn't match the dropdown options — check those rows in the Sheet.</div>` : ''}
+      ${other > 0 ? `<div style="margin-top:14px;font-size:12.5px;color:var(--ink-soft);">${other} request${other===1?'':'s'} ${other===1?'has':'have'} a status that doesn't match any of the dropdown options — check those rows in the Sheet.</div>` : ''}
     </div>
   `;
 }
 
+let lastStaffSig = null;
+
+// Remember anything staff have typed/picked but not saved yet, plus which box has the cursor,
+// so a refresh with new data never wipes it.
+function captureStaffEdits(resultsEl){
+  const edits = {};
+  const slot = row => (edits[row] = edits[row] || {});
+  resultsEl.querySelectorAll('.statusSelect').forEach(sel => {
+    if (sel.value !== sel.dataset.orig) slot(sel.dataset.row).status = sel.value;
+  });
+  resultsEl.querySelectorAll('.ufield').forEach(inp => {
+    if (inp.value !== inp.defaultValue) slot(inp.dataset.row)['f_' + inp.dataset.key] = inp.value;
+  });
+  let focus = null;
+  const a = document.activeElement;
+  if (a && resultsEl.contains(a) && a.dataset && a.dataset.row) {
+    focus = { row:a.dataset.row, key:a.dataset.key || null, isSelect:a.classList.contains('statusSelect'),
+              pos:(typeof a.selectionStart === 'number') ? a.selectionStart : null };
+  }
+  return { edits, focus };
+}
+
+function restoreStaffEdits(resultsEl, saved){
+  Object.keys(saved.edits).forEach(row => {
+    const e = saved.edits[row];
+    if (e.status !== undefined) {
+      const sel = resultsEl.querySelector(`.statusSelect[data-row="${row}"]`);
+      if (sel) sel.value = e.status;
+    }
+    Object.keys(e).forEach(k => {
+      if (k.indexOf('f_') !== 0) return;
+      const inp = resultsEl.querySelector(`.ufield[data-row="${row}"][data-key="${k.slice(2)}"]`);
+      if (inp) inp.value = e[k];
+    });
+  });
+  const f = saved.focus;
+  if (f) {
+    const el = f.isSelect ? resultsEl.querySelector(`.statusSelect[data-row="${f.row}"]`)
+                          : resultsEl.querySelector(`.ufield[data-row="${f.row}"][data-key="${f.key}"]`);
+    if (el) {
+      el.focus();
+      if (f.pos != null) { try { el.setSelectionRange(f.pos, f.pos); } catch (e) {} }
+    }
+  }
+}
+
 function renderStaffCache(){
   const resultsEl = document.getElementById('staffResults');
-
-  // The 15s poll rebuilds this whole list — if staff are mid-edit (typing a remark, picking a
-  // status) that rebuild would wipe it out from under them. Skip this refresh while any field in
-  // the list is focused; the next poll after they're done will pick up fresh data as normal.
-  const active = document.activeElement;
-  if (active && resultsEl.contains(active) && active.tagName !== 'BUTTON') {
-    return;
-  }
-
   const c = cfg();
+
+  // Nothing changed since the last draw -> leave the page (and whatever staff are typing) alone.
+  const sig = currentDept + '|' + staffFilter + '|' + JSON.stringify(staffCache);
+  if (sig === lastStaffSig && resultsEl.children.length) return;
+  lastStaffSig = sig;
+
+  const saved = captureStaffEdits(resultsEl);
   const data = staffFilter === 'All' ? staffCache : staffCache.filter(r => normStatus(r[c.statusField]) === staffFilter);
   if (!data.length) {
     resultsEl.innerHTML = `<div class="panel empty"><div class="glyph">—</div>No requests in this view.</div>`;
     return;
   }
   resultsEl.innerHTML = data.map(r => ticketHtml(r, { staff: true })).join('');
+  restoreStaffEdits(resultsEl, saved);
+
   resultsEl.querySelectorAll('.saveBtn').forEach(btn => {
     btn.addEventListener('click', async () => {
       const row = btn.dataset.row;
-      const status = resultsEl.querySelector(`.statusSelect[data-row="${row}"]`).value;
+      const sel = resultsEl.querySelector(`.statusSelect[data-row="${row}"]`);
+      const status = sel.value;
+      // Send only what staff actually changed, so saving a status never rewrites other cells —
+      // and clearing a box really clears that cell.
       const fields = {};
-      resultsEl.querySelectorAll(`.ufield[data-row="${row}"]`).forEach(inp => {
-        fields[inp.dataset.key] = inp.value;
-      });
+      const inputs = resultsEl.querySelectorAll(`.ufield[data-row="${row}"]`);
+      inputs.forEach(inp => { if (inp.value !== inp.defaultValue) fields[inp.dataset.key] = inp.value; });
       btn.disabled = true; btn.textContent = 'Saving...';
       try{
-        await api('updateStatus', { passcode: staffPasscode, rowIndex: row, status, fields: JSON.stringify(fields) });
+        await api('updateStatus', { passcode: staffPasscode, rowIndex: row, status, fields: JSON.stringify(fields), fieldsMode: 'changed' });
+        // What is on screen is now what is saved, so it no longer counts as an unsaved edit.
+        sel.dataset.orig = status;
+        inputs.forEach(inp => { inp.defaultValue = inp.value; });
+        lastStaffSig = null;
         await refreshStaff();
       }catch(err){
         alert(err.message);
